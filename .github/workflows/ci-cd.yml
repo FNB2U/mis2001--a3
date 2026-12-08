@@ -1,0 +1,87 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    name: Unit tests (backend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt
+      - name: Run pytest
+        working-directory: backend
+        run: pytest -v
+
+  integration:
+    name: Build containers & integration test
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start all services
+        run: docker compose up -d --build
+      - name: Wait for the app to be healthy
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fs http://localhost:8080/api/health; then echo; echo "App is up"; exit 0; fi
+            sleep 2
+          done
+          echo "App did not become healthy"; exit 1
+      - name: End-to-end check through frontend -> backend -> database
+        run: |
+          curl -fs http://localhost:8080/ | grep -q "Task Manager"
+          curl -fs -X POST -H "Content-Type: application/json" \
+               -d '{"title":"CI smoke test"}' http://localhost:8080/api/tasks
+          curl -fs http://localhost:8080/api/tasks | grep -q "CI smoke test"
+          curl -fs http://localhost:8080/api/health | grep -q postgres
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
+  deploy:
+    name: Publish images to GitHub Container Registry
+    needs: integration
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lower-case image owner
+        run: echo "OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build & push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ghcr.io/${{ env.OWNER }}/task-manager-backend:latest
+            ghcr.io/${{ env.OWNER }}/task-manager-backend:${{ github.sha }}
+      - name: Build & push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ghcr.io/${{ env.OWNER }}/task-manager-frontend:latest
+            ghcr.io/${{ env.OWNER }}/task-manager-frontend:${{ github.sha }}
